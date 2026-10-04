@@ -51,11 +51,13 @@ import {
   resolveActiveTopicDocumentInitialContext,
 } from '@/store/chat/utils/activeTopicDocumentContext';
 import { messageMapKey } from '@/store/chat/utils/messageMapKey';
+import { topicMapKey } from '@/store/chat/utils/topicMapKey';
 import { getElectronStoreState } from '@/store/electron';
 import { getUserStoreState } from '@/store/user';
 import { userProfileSelectors } from '@/store/user/selectors';
 
 import { type Store as ConversationStore } from '../../action';
+import { type CodexMessageEdit, prepareCodexEdit } from './codexEdit';
 import { MAX_HETERO_AUTO_RETRIES } from './heteroRetryConfig';
 
 const buildRetryInitialContext = (editorData: Record<string, any> | null | undefined) => {
@@ -252,6 +254,10 @@ export const runHeterogeneousFromExistingMessage = async (
     heterogeneousProvider: HeterogeneousProviderConfig;
     /** Image attachments from the original user message — forwarded to the CLI for vision support */
     imageList?: ChatImageItem[];
+    /** Existing execution operation registered before exposing a replacement topic. */
+    operationId?: string;
+    /** Captured cancellation signal for a prepared edit; ordinary entries omit it. */
+    signal?: AbortSignal;
     parentMessageId: string;
     parentOperationId: string;
     prompt: string;
@@ -278,6 +284,8 @@ export const runHeterogeneousFromExistingMessage = async (
     context,
     heterogeneousProvider,
     imageList,
+    operationId: preparedOperationId,
+    signal,
     parentMessageId,
     parentOperationId,
     prompt,
@@ -289,7 +297,9 @@ export const runHeterogeneousFromExistingMessage = async (
   const agentId = context.agentId;
   if (!agentId) throw new Error('agentId is required for heterogeneous agent');
 
+  signal?.throwIfAborted();
   await ensureEffectiveAgencyAccess(agentId);
+  signal?.throwIfAborted();
   const { cwdChanged, reason, resumeBindingKey, resumeSessionId, workingDirectory } =
     resolveHeteroRunContext(chatStore, context, agentId, topicOverride);
   if (replayTranscript && !resumeSessionId) {
@@ -321,45 +331,60 @@ export const runHeterogeneousFromExistingMessage = async (
     topicId: context.topicId ?? undefined,
   });
 
-  // Pull the new row into the store so the loading bubble is visible while
-  // the executor runs (the executor only dispatches updates, not creates).
-  // Scoped to THIS context: restart recovery runs this for a topic the user
-  // may not be looking at, and an unscoped refresh would hit the active topic
-  // instead — leaving the new row out of the store, so every step the executor
-  // chains under it renders as an orphan group.
-  await chatStore.refreshMessages(context);
+  let handedOff = false;
+  try {
+    // Pull the new row into the store so the loading bubble is visible while
+    // the executor runs (the executor only dispatches updates, not creates).
+    // Scoped to THIS context: restart recovery runs this for a topic the user
+    // may not be looking at, and an unscoped refresh would hit the active topic
+    // instead — leaving the new row out of the store, so every step the executor
+    // chains under it renders as an orphan group.
+    await chatStore.refreshMessages(context);
 
-  const { operationId: heteroOpId } = chatStore.startOperation({
-    context,
-    label: 'Heterogeneous Agent Execution',
-    metadata: { heterogeneousType: heterogeneousProvider.type },
-    parentOperationId,
-    type: 'execHeterogeneousAgent',
-  });
-  chatStore.associateMessageWithOperation(assistantMsg.id, heteroOpId);
+    const heteroOpId =
+      preparedOperationId ??
+      chatStore.startOperation({
+        context,
+        label: 'Heterogeneous Agent Execution',
+        metadata: { heterogeneousType: heterogeneousProvider.type },
+        parentOperationId,
+        type: 'execHeterogeneousAgent',
+      }).operationId;
+    chatStore.associateMessageWithOperation(assistantMsg.id, heteroOpId);
 
-  const { executeHeterogeneousAgent } =
-    await import('@/store/chat/slices/agentRun/actions/transports/hetero/heterogeneousAgentExecutor');
-  const outcome = await executeHeterogeneousAgent(() => useChatStore.getState(), {
-    assistantMessageId: assistantMsg.id,
-    context,
-    heterogeneousProvider: effectiveHeterogeneousProvider,
-    imageList: imageList?.length ? imageList : undefined,
-    message: prompt,
-    operationId: heteroOpId,
-    ...(replayTranscript
-      ? { replayTranscript: true, replayTranscriptConfigDir, replayTranscriptStartedAt }
-      : {}),
-    resumeBindingKey,
-    resumeSessionId,
-    workingDirectory,
-  });
+    const { executeHeterogeneousAgent } =
+      await import('@/store/chat/slices/agentRun/actions/transports/hetero/heterogeneousAgentExecutor');
+    signal?.throwIfAborted();
+    handedOff = true;
+    const outcome = await executeHeterogeneousAgent(() => useChatStore.getState(), {
+      assistantMessageId: assistantMsg.id,
+      context,
+      heterogeneousProvider: effectiveHeterogeneousProvider,
+      imageList: imageList?.length ? imageList : undefined,
+      message: prompt,
+      operationId: heteroOpId,
+      ...(signal ? { signal } : {}),
+      ...(replayTranscript
+        ? { replayTranscript: true, replayTranscriptConfigDir, replayTranscriptStartedAt }
+        : {}),
+      resumeBindingKey,
+      resumeSessionId,
+      workingDirectory,
+    });
 
-  return {
-    assistantMessageId: assistantMsg.id,
-    replayComplete: outcome?.replay?.complete,
-    terminalError: outcome?.terminalError,
-  };
+    return {
+      assistantMessageId: assistantMsg.id,
+      replayComplete: outcome?.replay?.complete,
+      terminalError: outcome?.terminalError,
+    };
+  } catch (error) {
+    if (signal?.aborted && !handedOff) {
+      // Stop before dispatch must not leave a permanent loading placeholder.
+      await messageService.updateMessage(assistantMsg.id, { content: '' }, context);
+      await chatStore.refreshMessages(context);
+    }
+    throw error;
+  }
 };
 
 export interface HeteroContinuationScheduleParams {
@@ -570,6 +595,176 @@ const regenerateUserMessageFromSource = async (
 };
 
 /**
+ * Persists an edited Codex prompt in its own topic before starting the replacement run.
+ *
+ * Use when:
+ * - Confirming a historical Codex user-message edit.
+ *
+ * Expects:
+ * - A captured source conversation; its messages and native session remain untouched.
+ *
+ * Returns:
+ * - After the replacement is persisted and execution has been handed off.
+ * - Preparation errors reject so the editor retains the draft.
+ *
+ * Call stack:
+ * regenerateUserMessage (edit)
+ *   -> regenerateCodexEditFromSource
+ *     -> {@link prepareCodexEdit}
+ *     -> {@link runHeterogeneousFromExistingMessage}
+ */
+const regenerateCodexEditFromSource = async (
+  messageId: string,
+  source: RegenerateUserMessageSource,
+  edit: CodexMessageEdit,
+) => {
+  const { context, hooks, readDbMessages } = source;
+  const chatStore = useChatStore.getState();
+  if (!context.agentId || !context.topicId)
+    throw new Error(t('messageAction.codexEdit.sourceUnavailable', { ns: 'chat' }));
+  if (operationSelectors.isInputLoadingByContext(context)(chatStore)) {
+    throw new Error(t('messageAction.regenerateAlreadyRunning', { ns: 'chat' }));
+  }
+  const { operationId } = chatStore.startOperation({
+    context,
+    type: 'regenerate',
+  });
+  chatStore.associateMessageWithOperation(messageId, operationId);
+  let replacement: Awaited<ReturnType<typeof prepareCodexEdit>> | undefined;
+  let accepted = false;
+  let targetOperationId: string | undefined;
+  let targetAbortController: AbortController | undefined;
+  try {
+    await ensureEffectiveAgencyAccess(context.agentId);
+    const topic = await topicService.getTopicDetail(context.topicId);
+    if (!topic) throw new Error(t('messageAction.codexEdit.sourceUnavailable', { ns: 'chat' }));
+    const { agencyConfig, isWorkspaceAgent, workspaceScoped } = getEffectiveAgencyConfig(
+      context.agentId,
+      topic,
+    );
+    const heterogeneousProvider = agencyConfig?.heterogeneousProvider;
+    const runtimeType = selectRuntimeType({
+      boundDeviceId: agencyConfig?.boundDeviceId,
+      executionTarget: agencyConfig?.executionTarget,
+      heterogeneousProvider,
+      isGatewayMode: chatStore.isGatewayModeEnabled(context.agentId),
+      isWorkspaceAgent,
+      workspaceScoped,
+    });
+    if (runtimeType !== 'hetero' || heterogeneousProvider?.type !== 'codex') {
+      throw new Error(t('messageAction.codexEdit.requiresLocal', { ns: 'chat' }));
+    }
+    const { workingDirectory } = resolveHeteroRunContext(
+      chatStore,
+      context,
+      context.agentId,
+      topic,
+    );
+    replacement = await prepareCodexEdit({
+      context,
+      edit,
+      messageId,
+      messages: readDbMessages(),
+      topic,
+      workingDirectory,
+    });
+    await chatStore.refreshTopic();
+    await chatStore.refreshMessages(replacement.context);
+    const operation = operationSelectors.getOperationById(operationId)(useChatStore.getState());
+    if (operation && operation.status !== 'running') {
+      throw new Error(t('messageAction.codexEdit.cancelled', { ns: 'chat' }));
+    }
+    // The target composer must queue follow-ups even while assistant persistence
+    // is pending. The executor reuses this operation rather than registering another.
+    const targetOperation = chatStore.startOperation({
+      context: replacement.context,
+      label: 'Heterogeneous Agent Execution',
+      metadata: { heterogeneousType: heterogeneousProvider.type },
+      parentOperationId: operationId,
+      type: 'execHeterogeneousAgent',
+    });
+    targetOperationId = targetOperation.operationId;
+    targetAbortController = targetOperation.abortController;
+    // The new prompt is durable. Release the editor before the native runtime can
+    // request user interaction, but never dismiss a draft on preparation failure.
+    accepted = true;
+    // The target operation now owns execution. Release the source before its
+    // composer is reachable again, so source sends cannot queue behind a run
+    // whose completion only drains the replacement topic.
+    chatStore.completeOperation(operationId);
+    edit.onAccepted?.();
+    if (context.isolatedTopic) {
+      // Embedded hosts own their visible topic independently of global navigation.
+      await hooks.onTopicCreated?.(replacement.topic.id);
+    } else {
+      await chatStore.switchTopic(replacement.topic.id, {
+        onlyIfActiveAgentId: context.agentId,
+        onlyIfActiveTopicIn: [context.topicId],
+      });
+    }
+    const target = replacement;
+    // The runtime owns its own assistant/error row. Keep this promise observed
+    // while allowing the editor to finish as soon as its submission is durable.
+    void runHeterogeneousFromExistingMessage(chatStore, {
+      context: target.context,
+      heterogeneousProvider: {
+        ...heterogeneousProvider,
+        systemContext: [heterogeneousProvider.systemContext, target.systemContext]
+          .filter(Boolean)
+          .join('\n\n'),
+      },
+      imageList: target.imageList,
+      operationId: targetOperationId,
+      signal: targetAbortController.signal,
+      parentMessageId: target.messageId,
+      parentOperationId: operationId,
+      prompt: edit.content,
+      topic: target.topic,
+    }).catch((error: unknown) => {
+      if (targetAbortController?.signal.aborted) return;
+      console.error('[Codex edit] Replacement execution failed:', error);
+      if (targetOperationId)
+        chatStore.failOperation(targetOperationId, {
+          message: error instanceof Error ? error.message : String(error),
+          type: 'RegenerateError',
+        });
+      toast.error(error instanceof Error ? error.message : String(error));
+    });
+  } catch (error) {
+    if (targetOperationId)
+      chatStore.failOperation(targetOperationId, {
+        message: error instanceof Error ? error.message : String(error),
+        type: 'RegenerateError',
+      });
+    if (replacement && !accepted) {
+      try {
+        await topicService.removeTopic(replacement.topic.id);
+        // Preparation may already have exposed this row through refreshTopic.
+        // Clear its owning cache even if navigation changed before cleanup.
+        const containerKey = topicMapKey({
+          agentId: replacement.context.agentId,
+          groupId: replacement.context.groupId,
+        });
+        chatStore.internal_dispatchTopic({
+          containerKey,
+          id: replacement.topic.id,
+          type: 'deleteTopic',
+        });
+        await chatStore.refreshTopic(containerKey);
+      } catch (cleanupError) {
+        console.error('[Codex edit] Could not remove unaccepted replacement:', cleanupError);
+      }
+    }
+    if (!accepted)
+      chatStore.failOperation(operationId, {
+        message: error instanceof Error ? error.message : String(error),
+        type: 'RegenerateError',
+      });
+    throw error;
+  }
+};
+
+/**
  * Generation Actions
  *
  * Handles generation control (stop, cancel, regenerate, continue)
@@ -683,7 +878,7 @@ export interface GenerationAction {
   /**
    * Regenerate a user message
    */
-  regenerateUserMessage: (messageId: string) => Promise<void>;
+  regenerateUserMessage: (messageId: string, edit?: CodexMessageEdit) => Promise<void>;
 
   /**
    * Resend a thread message
@@ -1293,8 +1488,11 @@ export const generationSlice: StateCreator<
     await get().regenerateUserMessage(userId);
   },
 
-  regenerateUserMessage: async (messageId: string) =>
-    regenerateUserMessageFromSource(messageId, captureRegenerateUserMessageSource(get)),
+  regenerateUserMessage: async (messageId: string, edit?: CodexMessageEdit) => {
+    const source = captureRegenerateUserMessageSource(get);
+    if (edit) return regenerateCodexEditFromSource(messageId, source, edit);
+    return regenerateUserMessageFromSource(messageId, source);
+  },
 
   resendThreadMessage: async (messageId: string) => {
     // Resend is essentially regenerating the user message in thread context

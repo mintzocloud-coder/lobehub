@@ -1,20 +1,39 @@
 import { AgentManagementIdentifier } from '@lobechat/builtin-tool-agent-management';
 import { act } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createStore as createZustandStore } from 'zustand/vanilla';
 
 import { messageService } from '@/services/message';
 import { topicService } from '@/services/topic';
 import { agentSelectors } from '@/store/agent/selectors';
 import * as agentDispatcher from '@/store/chat/slices/agentRun/actions/dispatch/agentDispatcher';
 import * as heterogeneousAgentExecutor from '@/store/chat/slices/agentRun/actions/transports/hetero/heterogeneousAgentExecutor';
+import { OperationActionsImpl } from '@/store/chat/slices/operation/actions';
+import { initialOperationState } from '@/store/chat/slices/operation/initialState';
+import { operationSelectors } from '@/store/chat/slices/operation/selectors';
 import { INPUT_LOADING_OPERATION_TYPES } from '@/store/chat/slices/operation/types';
+import { topicReducer } from '@/store/chat/slices/topic/reducer';
 import { messageMapKey } from '@/store/chat/utils/messageMapKey';
 
 import { type ConversationContext, type ConversationHooks } from '../../../types';
 import { createStore } from '../../index';
 import { MAX_HETERO_AUTO_RETRIES } from './heteroRetryConfig';
 
-vi.mock('@/services/topic', () => ({ topicService: { cancelRateLimitContinuation: vi.fn() } }));
+vi.mock('@/services/topic', () => ({
+  topicService: {
+    cancelRateLimitContinuation: vi.fn(),
+    createTopic: vi.fn().mockResolvedValue('edited-topic'),
+    getTopicDetail: vi.fn().mockResolvedValue({
+      id: 'topic-1',
+      title: 'Source',
+      model: 'gpt-5.4',
+      provider: 'codex',
+      metadata: { heteroSessionId: 'old-native-session', workingDirectory: '/work/repo' },
+    }),
+    removeTopic: vi.fn().mockResolvedValue(undefined),
+    updateTopicMetadata: vi.fn().mockResolvedValue(undefined),
+  },
+}));
 
 // Mock useChatStore
 const mockCancelOperations = vi.fn();
@@ -1739,8 +1758,11 @@ describe('Generation Actions', () => {
       const mockAssociateMessageWithOperation = vi.fn();
       const mockHeteroStartOperation = vi
         .fn()
-        .mockReturnValueOnce({ operationId: 'regen-op-id' }) // parent regenerate op
-        .mockReturnValueOnce({ operationId: 'hetero-op-id' }); // child execHeterogeneousAgent op
+        .mockReturnValueOnce({ operationId: 'regen-op-id', abortController: new AbortController() }) // parent regenerate op
+        .mockReturnValueOnce({
+          operationId: 'hetero-op-id',
+          abortController: new AbortController(),
+        }); // child execHeterogeneousAgent op
 
       const { useChatStore } = await import('@/store/chat');
       vi.mocked(useChatStore.getState).mockReturnValue({
@@ -1757,6 +1779,8 @@ describe('Generation Actions', () => {
         isGatewayModeEnabled: vi.fn(() => false),
         switchMessageBranch: mockSwitchMessageBranch,
         refreshMessages: mockRefreshMessages,
+        refreshTopic: vi.fn().mockResolvedValue(undefined),
+        switchTopic: vi.fn().mockResolvedValue(undefined),
         associateMessageWithOperation: mockAssociateMessageWithOperation,
         executeClientAgent: mockExecuteClientAgent,
         executeGatewayAgent: mockExecuteGatewayAgent,
@@ -1781,14 +1805,364 @@ describe('Generation Actions', () => {
         () => ({ agencyConfig: { heterogeneousProvider } }) as any,
       );
 
+      vi.spyOn(messageService, 'batchMutateOrThrow').mockResolvedValue({ success: true });
+      vi.spyOn(messageService, 'updateMessage').mockResolvedValue({ messages: [], success: true });
+
       createMessageSpy = vi
         .spyOn(messageService, 'createMessage')
+        .mockReset()
         .mockResolvedValue({ id: 'hetero-assistant-msg', messages: [] } as any) as any;
 
       executeHeterogeneousAgentSpy = vi
         .spyOn(heterogeneousAgentExecutor, 'executeHeterogeneousAgent')
+        .mockReset()
         .mockResolvedValue(undefined) as any;
     });
+
+    /** @example Editing U2 replays U1/A1, sends the replacement, and excludes old U2/A2/U3. */
+    it('resends an edited historical Codex prompt in a fresh session with its context', async () => {
+      // ROOT CAUSE:
+      //
+      // Opening Edit alone leaves historical prompts on the save-only path. Reusing
+      // the normal heterogeneous retry also resumes the native session AFTER the old
+      // prompt and its descendants. An edit must send the replacement on a fresh
+      // session seeded only with the selected message's ancestors.
+      await setupHeteroChatStore({
+        operationsByContext: {},
+        topicDataMap: {
+          test: {
+            items: [
+              {
+                id: 'topic-1',
+                model: 'gpt-5.4',
+                provider: 'codex',
+                metadata: { heteroSessionId: 'old-native-session', workingDirectory: '/work/repo' },
+              },
+            ],
+          },
+        },
+      });
+      const { getAgentStoreState } = await import('@/store/agent');
+      const config = agentSelectors.getAgentConfigById('session-1')(getAgentStoreState());
+      vi.mocked(agentSelectors.getAgentConfigById).mockReturnValue(() => ({
+        ...config,
+        agencyConfig: {
+          heterogeneousProvider: { type: 'codex', systemContext: 'Keep project rules' },
+        },
+      }));
+      const context: ConversationContext = {
+        agentId: 'session-1',
+        topicId: 'topic-1',
+        threadId: null,
+      };
+      const messages = [
+        {
+          id: 'u1',
+          content: 'Remember PRIOR_TOKEN',
+          role: 'user' as const,
+          imageList: [{ id: 'prior-image', url: 'https://example.com/prior.png', alt: 'prior' }],
+        },
+        { id: 'a1', content: 'PRIOR_REPLY', role: 'assistant' as const, parentId: 'u1' },
+        {
+          id: 'u2',
+          content: 'OLD_PROMPT',
+          role: 'user' as const,
+          parentId: 'a1',
+          imageList: [{ id: 'image-1', url: 'https://example.com/image.png', alt: 'attachment' }],
+        },
+        { id: 'a2', content: 'OLD_RESPONSE', role: 'assistant' as const, parentId: 'u2' },
+        { id: 'u3', content: 'LATER_PROMPT', role: 'user' as const, parentId: 'a2' },
+      ].map((message, index) => ({ ...message, createdAt: index + 1, updatedAt: index + 1 }));
+      const store = createStore({ context });
+      store.setState({ dbMessages: messages, displayMessages: messages });
+      const update = vi
+        .spyOn(messageService, 'updateMessage')
+        .mockResolvedValue({ messages, success: true });
+      const editorData = { attachment: 'image-1' };
+
+      await store.getState().regenerateUserMessage('u2', { content: 'EDITED_PROMPT', editorData });
+      await vi.waitFor(() => expect(executeHeterogeneousAgentSpy).toHaveBeenCalled());
+
+      /** @example The persisted prompt and editor attachments belong to the original context. */
+      expect(update).not.toHaveBeenCalled();
+      /** @example Native execution preserves the image, cwd and topic-pinned model without resuming old history. */
+      expect(executeHeterogeneousAgentSpy).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.objectContaining({
+          context: { ...context, topicId: 'edited-topic' },
+          message: 'EDITED_PROMPT',
+          imageList: [...messages[0].imageList!, ...messages[2].imageList!],
+          resumeSessionId: undefined,
+          workingDirectory: '/work/repo',
+          heterogeneousProvider: expect.objectContaining({ type: 'codex', model: 'gpt-5.4' }),
+        }),
+      );
+      const runtimeContext = vi.mocked(heterogeneousAgentExecutor.executeHeterogeneousAgent).mock
+        .calls[0][1].heterogeneousProvider.systemContext;
+      /** @example Prior instructions and the selected ancestry survive. */
+      expect(runtimeContext).toContain('Keep project rules');
+      /** @example The preceding user message survives the edit. */
+      expect(runtimeContext).toContain('PRIOR_TOKEN');
+      /** @example The preceding assistant response survives the edit. */
+      expect(runtimeContext).toContain('PRIOR_REPLY');
+      /** @example Superseded prompts and replies cannot contaminate the restarted session. */
+      expect(runtimeContext).not.toMatch(/OLD_PROMPT|OLD_RESPONSE|LATER_PROMPT/);
+    });
+
+    /** @example The target composer stays queue-blocked throughout asynchronous edit dispatch. */
+    it.each([
+      { isolatedTopic: false, terminal: 'completed' },
+      { isolatedTopic: false, terminal: 'failed' },
+      { isolatedTopic: true, terminal: 'completed' },
+      { isolatedTopic: true, terminal: 'failed' },
+      { isolatedTopic: false, terminal: 'cancelledBeforeCreate' },
+      { isolatedTopic: false, terminal: 'cancelledDuringCreate' },
+    ] as const)(
+      'blocks the replacement before navigation (isolated=$isolatedTopic, dispatch=$terminal)',
+      async ({ isolatedTopic, terminal }) => {
+        // ROOT CAUSE:
+        // Navigation exposed an idle target before assistant persistence registered its
+        // runtime operation. An immediate follow-up could start a second native run.
+        // The edit now registers that same runtime operation before navigation.
+        await setupHeteroChatStore({ operationsByContext: {} });
+        const { useChatStore } = await import('@/store/chat');
+        const state = useChatStore.getState();
+        const chat = createZustandStore(() => ({
+          ...state,
+          ...structuredClone(initialOperationState),
+        }));
+        const operations = new OperationActionsImpl(chat.setState, chat.getState);
+        chat.setState({
+          startOperation: operations.startOperation,
+          completeOperation: operations.completeOperation,
+          failOperation: operations.failOperation,
+          associateMessageWithOperation: operations.associateMessageWithOperation,
+          cancelOperation: operations.cancelOperation,
+          updateOperationMetadata: operations.updateOperationMetadata,
+          cleanupCompletedOperations: vi.fn(),
+        });
+        vi.mocked(useChatStore.getState).mockImplementation(chat.getState);
+        const { getAgentStoreState } = await import('@/store/agent');
+        const config = agentSelectors.getAgentConfigById('session-1')(getAgentStoreState());
+        vi.mocked(agentSelectors.getAgentConfigById).mockReturnValue(() => ({
+          ...config,
+          agencyConfig: { heterogeneousProvider: { type: 'codex' } },
+        }));
+        const sourceContext = { agentId: 'session-1', topicId: 'topic-1', threadId: null };
+        const sourceBlockers = () =>
+          operationSelectors.getRunningQueueBlockingOperationIds(sourceContext)(chat.getState());
+        const targetContext = { agentId: 'session-1', topicId: 'edited-topic', threadId: null };
+        const blockers = () =>
+          operationSelectors.getRunningQueueBlockingOperationIds(targetContext)(chat.getState());
+        const navigate = vi.fn(async () => {
+          // ROOT CAUSE:
+          // The source wrapper remained a queue blocker until the replacement
+          // finished, but only the target executor drained messages. Returning
+          // to the source could therefore enqueue a message with no drain owner.
+          /** @example Once the replacement is handed off, source sends no longer queue behind it. */
+          expect(sourceBlockers()).toEqual([]);
+          /** @example Sending immediately after navigation must queue behind the edited run. */
+          expect(blockers()).toHaveLength(1);
+          if (terminal === 'cancelledBeforeCreate')
+            await chat.getState().cancelOperation(blockers()[0]);
+        });
+        const globalNavigate = isolatedTopic ? vi.fn() : navigate;
+        chat.setState({ switchTopic: globalNavigate });
+        const pending =
+          Promise.withResolvers<Awaited<ReturnType<typeof messageService.createMessage>>>();
+        vi.mocked(messageService.createMessage).mockReturnValueOnce(pending.promise);
+        const nativeCompletion = Promise.withResolvers<void>();
+        vi.mocked(heterogeneousAgentExecutor.executeHeterogeneousAgent).mockImplementationOnce(
+          async (_get, params) => {
+            /** @example Dispatch reuses the one registered target operation. */
+            expect(blockers()).toEqual([params.operationId]);
+            await nativeCompletion.promise;
+            chat.getState().completeOperation(params.operationId);
+          },
+        );
+        const store = createStore({
+          context: { agentId: 'session-1', topicId: 'topic-1', threadId: null, isolatedTopic },
+          hooks: isolatedTopic ? { onTopicCreated: navigate } : {},
+          initialMessages: [
+            { id: 'user', role: 'user', content: 'original', createdAt: 1, updatedAt: 1 },
+          ],
+        });
+        await store.getState().regenerateUserMessage('user', { content: 'EDITED' });
+        // ROOT CAUSE:
+        // Embedded hosts keep their topic locally. Switching the global chat store
+        // cannot expose their replacement; reuse the existing topic-created callback.
+        if (isolatedTopic) {
+          /** @example Embedded edits bind the visible panel before dispatch. */
+          expect(navigate).toHaveBeenCalledWith('edited-topic');
+          /** @example An embedded edit leaves the main conversation selection alone. */
+          expect(globalNavigate).not.toHaveBeenCalled();
+        }
+        /** @example Durable navigation has completed while assistant persistence remains pending. */
+        expect(navigate).toHaveBeenCalled();
+        if (terminal === 'cancelledBeforeCreate' || terminal === 'cancelledDuringCreate') {
+          // ROOT CAUSE:
+          // The prepared operation could be aborted while assistant persistence
+          // was pending, then reused to start a native writer with discarded events.
+          if (terminal === 'cancelledDuringCreate')
+            await chat.getState().cancelOperation(blockers()[0]);
+          pending.resolve({ id: 'assistant', messages: [] });
+          /** @example Cancellation settles the parent without starting a native writer. */
+          await vi.waitFor(() =>
+            expect(
+              Object.values(chat.getState().operations).every((op) => op.status !== 'running'),
+            ).toBe(true),
+          );
+          /** @example A stopped edit cannot execute after its awaited preparation resumes. */
+          expect(executeHeterogeneousAgentSpy).not.toHaveBeenCalled();
+          /** @example Stop before persistence avoids even the assistant write. */
+          expect(createMessageSpy).toHaveBeenCalledTimes(
+            terminal === 'cancelledBeforeCreate' ? 0 : 1,
+          );
+          /** @example Stop remains cancelled, not rewritten into a failure. */
+          expect(
+            Object.values(chat.getState().operations).find(
+              (op) => op.type === 'execHeterogeneousAgent',
+            )?.status,
+          ).toBe('cancelled');
+          return;
+        }
+        /** @example No second run can start in the persistence gap. */
+        expect(blockers()).toHaveLength(1);
+        if (terminal === 'failed') pending.reject(new Error('assistant persistence unavailable'));
+        else pending.resolve({ id: 'assistant', messages: [] });
+        if (terminal === 'completed') {
+          /** @example Keep the native replacement in flight while the source receives another run. */
+          await vi.waitFor(() => expect(executeHeterogeneousAgentSpy).toHaveBeenCalledTimes(1));
+          /** @example The sendMessage queue predicate permits the original conversation to send. */
+          expect(sourceBlockers()).toEqual([]);
+          const sourceRun = chat.getState().startOperation({
+            context: sourceContext,
+            type: 'execHeterogeneousAgent',
+          });
+          nativeCompletion.resolve();
+          /** @example Target completion cannot settle a later source run. */
+          await vi.waitFor(() => expect(blockers()).toEqual([]));
+          /** @example The newly sent source run retains its own lifecycle. */
+          expect(sourceBlockers()).toEqual([sourceRun.operationId]);
+        }
+        /** @example Both successful dispatch and preparation failure release the target context. */
+        await vi.waitFor(() => expect(blockers()).toEqual([]));
+        /** @example Failure cannot invoke the native executor. */
+        expect(executeHeterogeneousAgentSpy).toHaveBeenCalledTimes(terminal === 'failed' ? 0 : 1);
+      },
+    );
+
+    /** @example A rejected edit must not launch Codex with an unsaved replacement. */
+    it('does not run Codex when the edit is not persisted', async () => {
+      // ROOT CAUSE:
+      //
+      // updateMessage can resolve successfully at the transport layer while returning
+      // success: false. Awaiting it alone would still run the replacement prompt.
+      await setupHeteroChatStore({ operationsByContext: {} });
+      const { getAgentStoreState } = await import('@/store/agent');
+      const config = agentSelectors.getAgentConfigById('session-1')(getAgentStoreState());
+      vi.mocked(agentSelectors.getAgentConfigById).mockReturnValue(() => ({
+        ...config,
+        agencyConfig: { heterogeneousProvider: { type: 'codex' } },
+      }));
+      const store = createStore({
+        context: { agentId: 'session-1', topicId: 'topic-1', threadId: null },
+        initialMessages: [
+          { id: 'user', role: 'user', content: 'original', createdAt: 1, updatedAt: 1 },
+        ],
+      });
+      vi.spyOn(messageService, 'batchMutateOrThrow').mockRejectedValueOnce(
+        new Error('The edited message could not be saved.'),
+      );
+
+      /** @example Persistence rejection reaches the caller with a useful error. */
+      await expect(
+        store.getState().regenerateUserMessage('user', { content: 'replacement' }),
+      ).rejects.toThrow('could not be saved');
+
+      /** @example An unsuccessful save cannot change the displayed response branch. */
+      expect(mockSwitchMessageBranch).not.toHaveBeenCalled();
+      /** @example The native session remains untouched when persistence fails. */
+      expect(executeHeterogeneousAgentSpy).not.toHaveBeenCalled();
+      /** @example The operation exposes its failure rather than leaving input loading. */
+      expect(mockFailOperation).toHaveBeenCalled();
+    });
+
+    /** @example A failed refresh removes only the unaccepted replacement and retains the editor. */
+    it.each(['refresh failure', 'cancellation'] as const)(
+      'keeps the draft and clears the replacement cache after %s',
+      async (failure) => {
+        // ROOT CAUSE:
+        //
+        // A failed refresh occurs after persistence but before the editor handoff.
+        // Retrying without removing the unaccepted topic would leave duplicate copies.
+        // Server deletion alone also leaves the row cached by refreshTopic; Stop during
+        // preparation reaches the same cleanup after that row has entered the sidebar.
+        const sourceTopic = { id: 'topic-1', title: 'Source', createdAt: 1, updatedAt: 1 };
+        let cachedTopics = [
+          sourceTopic,
+          { ...sourceTopic, id: 'edited-topic', title: 'Replacement' },
+        ];
+        const operations: Record<string, { status: string }> = {};
+        const dispatchTopic = vi.fn((payload: Parameters<typeof topicReducer>[1]) => {
+          cachedTopics = topicReducer(cachedTopics, payload);
+        });
+        const refreshTopic = vi.fn().mockResolvedValue(undefined);
+        const { mockRefreshMessages } = await setupHeteroChatStore({
+          activeAgentId: 'another-agent',
+          internal_dispatchTopic: dispatchTopic,
+          operations,
+          operationsByContext: {},
+          refreshTopic,
+        });
+        const { getAgentStoreState } = await import('@/store/agent');
+        const config = agentSelectors.getAgentConfigById('session-1')(getAgentStoreState());
+        vi.mocked(agentSelectors.getAgentConfigById).mockReturnValue(() => ({
+          ...config,
+          agencyConfig: { heterogeneousProvider: { type: 'codex' } },
+        }));
+        const store = createStore({
+          context: { agentId: 'session-1', topicId: 'topic-1', threadId: null },
+          initialMessages: [
+            { id: 'user', role: 'user', content: 'original', createdAt: 1, updatedAt: 1 },
+          ],
+        });
+        if (failure === 'refresh failure') {
+          mockRefreshMessages.mockRejectedValueOnce(new Error('refresh unavailable'));
+        } else {
+          mockRefreshMessages.mockImplementationOnce(async () => {
+            operations['regen-op-id'] = { status: 'cancelled' };
+          });
+        }
+        const onAccepted = vi.fn();
+
+        /** @example Persistence rejection reaches the caller with a useful error. */
+        await expect(
+          store.getState().regenerateUserMessage('user', { content: 'replacement', onAccepted }),
+        ).rejects.toThrow(failure === 'refresh failure' ? 'refresh unavailable' : /cancel/i);
+        /** @example Only the topic created by this submission is removed. */
+        expect(topicService.removeTopic).toHaveBeenCalledWith('edited-topic');
+        /** @example Cleanup targets the captured owner even after global navigation changes. */
+        expect(dispatchTopic).toHaveBeenCalledWith({
+          containerKey: 'agent_session-1',
+          id: 'edited-topic',
+          type: 'deleteTopic',
+        });
+        /** @example The sidebar retains the source and drops the failed replacement immediately. */
+        expect(cachedTopics).toEqual([sourceTopic]);
+        /** @example Revalidation happens after deletion and remains scoped to the source owner. */
+        expect(refreshTopic).toHaveBeenLastCalledWith('agent_session-1');
+        /** @example The draft has not been handed off or dismissed. */
+        expect(onAccepted).not.toHaveBeenCalled();
+
+        /** @example An unsuccessful save cannot change the displayed response branch. */
+        expect(mockSwitchMessageBranch).not.toHaveBeenCalled();
+        /** @example The native session remains untouched when persistence fails. */
+        expect(executeHeterogeneousAgentSpy).not.toHaveBeenCalled();
+        /** @example The operation exposes its failure rather than leaving input loading. */
+        expect(mockFailOperation).toHaveBeenCalled();
+      },
+    );
 
     it('routes regenerateUserMessage through executeHeterogeneousAgent with imageList + parentOperationId', async () => {
       const { mockRefreshMessages } = await setupHeteroChatStore();
@@ -1875,7 +2249,10 @@ describe('Generation Actions', () => {
       expect(executeHeterogeneousAgentSpy).toHaveBeenCalledWith(
         expect.any(Function),
         expect.objectContaining({
-          heterogeneousProvider: expect.objectContaining({ model: pinnedModel, type: providerType }),
+          heterogeneousProvider: expect.objectContaining({
+            model: pinnedModel,
+            type: providerType,
+          }),
         }),
       );
     });

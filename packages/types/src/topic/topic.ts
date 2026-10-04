@@ -696,9 +696,14 @@ export interface RecentTopic {
   updatedAt: Date;
 }
 
+/** Ownership, configuration and initial content for a new conversation topic. */
 export interface CreateTopicParams {
+  /** Agent owning the topic; distinct from the optional legacy session id. */
+  agentId?: string;
   favorite?: boolean;
   groupId?: string | null;
+  /** Source topic whose project and directory binding the server preserves for a replacement. */
+  inheritProjectFromTopicId?: string;
   messages?: string[];
   metadata?: ChatTopicMetadata;
   /** Pinned model snapshot for the new topic (see `ChatTopic.model`). */
