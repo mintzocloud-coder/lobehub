@@ -5,10 +5,20 @@ import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentModel } from '@/database/models/agent';
+import { DashboardModel } from '@/database/models/dashboard';
 import { MessageModel } from '@/database/models/message';
 import { TopicModel } from '@/database/models/topic';
 import { TrashModel } from '@/database/models/trash';
-import { messages, topics, trashItems, users, workspaces } from '@/database/schemas';
+import { WidgetModel } from '@/database/models/widget';
+import {
+  dashboards,
+  messages,
+  topics,
+  trashItems,
+  users,
+  widgets,
+  workspaces,
+} from '@/database/schemas';
 import type { LobeChatDatabase } from '@/database/type';
 
 import { TrashService } from '../index';
@@ -85,6 +95,66 @@ describe('TrashService', () => {
       expect(roots).toHaveLength(2);
       expect((await topicModel.query({ agentId: agent.id })).items).toHaveLength(0);
       expect((await service.list()).items).toHaveLength(2);
+    });
+  });
+
+  describe('widgets', () => {
+    it('restores a trashed widget from the bin', async () => {
+      const widgetModel = new WidgetModel(serverDB, userId);
+      const widget = await widgetModel.create({ title: 'Open PRs' });
+      await widgetModel.trash(widget.id);
+
+      const { items } = await service.list();
+      expect(items.map((i) => [i.resourceType, i.resourceId])).toEqual([['widget', widget.id]]);
+
+      const outcome = await service.restore(items.map((i) => i.id));
+      expect(outcome.failed).toEqual([]);
+      expect(outcome.restored).toHaveLength(1);
+      expect(await widgetModel.findById(widget.id)).toMatchObject({
+        id: widget.id,
+        isDeleted: null,
+      });
+      expect(await serverDB.select().from(trashItems)).toHaveLength(0);
+    });
+
+    it('purges a trashed widget when the bin is emptied', async () => {
+      const widgetModel = new WidgetModel(serverDB, userId);
+      const widget = await widgetModel.create({ title: 'Open PRs' });
+      await widgetModel.trash(widget.id);
+
+      expect(await service.emptyTrash()).toEqual({ hasMore: false, purged: 1 });
+      expect(await serverDB.select().from(widgets)).toHaveLength(0);
+      expect(await serverDB.select().from(trashItems)).toHaveLength(0);
+    });
+  });
+
+  describe('dashboards', () => {
+    it('restores a trashed dashboard from the bin', async () => {
+      const dashboardModel = new DashboardModel(serverDB, userId);
+      const board = await dashboardModel.create({ title: 'Ops' });
+      await dashboardModel.trash(board.id);
+
+      const { items } = await service.list();
+      expect(items.map((i) => [i.resourceType, i.resourceId])).toEqual([['dashboard', board.id]]);
+
+      const outcome = await service.restore(items.map((i) => i.id));
+      expect(outcome.failed).toEqual([]);
+      expect(outcome.restored).toHaveLength(1);
+      expect(await dashboardModel.findById(board.id)).toMatchObject({
+        id: board.id,
+        isDeleted: null,
+      });
+      expect(await serverDB.select().from(trashItems)).toHaveLength(0);
+    });
+
+    it('purges a trashed dashboard when the bin is emptied', async () => {
+      const dashboardModel = new DashboardModel(serverDB, userId);
+      const board = await dashboardModel.create({ title: 'Ops' });
+      await dashboardModel.trash(board.id);
+
+      expect(await service.emptyTrash()).toEqual({ hasMore: false, purged: 1 });
+      expect(await serverDB.select().from(dashboards)).toHaveLength(0);
+      expect(await serverDB.select().from(trashItems)).toHaveLength(0);
     });
   });
 
