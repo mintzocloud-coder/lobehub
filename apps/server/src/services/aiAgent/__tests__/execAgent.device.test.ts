@@ -531,6 +531,7 @@ describe('AiAgentService.execAgent - device auto-activation', () => {
   });
 
   describe('topic and explicit device binding', () => {
+    /** @example Switching a fixed target must not move a machine-local cwd with it. */
     it('uses the shared fixed device even when the request asks for another device', async () => {
       mockDeviceProxy.isConfigured = true;
       mockDeviceProxy.queryDeviceList.mockResolvedValue([onlineDevice, onlineDevice2]);
@@ -541,21 +542,46 @@ describe('AiAgentService.execAgent - device auto-activation', () => {
       });
       service = new AiAgentService(mockDb, userId, { workspaceId: 'workspace-1' });
 
+      // ROOT CAUSE:
+      //
+      // An idle bot reset carries the previous device and directory into a new run.
+      // Fixed workspace policy replaces the device, but the initial directory
+      // previously survived and was stamped onto the replacement device's topic.
+      // Filter the initial metadata before topic creation and runtime dispatch.
       await service.execAgent({
         agentId: 'agent-1',
+        appContext: {
+          initialTopicMetadata: {
+            repos: ['example/project'],
+            workingDirectory: '/old-device/project',
+            workingDirectoryConfig: { path: '/old-device/project' },
+          },
+        },
         deviceId: 'device-002',
         prompt: 'Run a command',
       });
 
+      /** @example The agent policy still chooses the current fixed device. */
       expect(mockCreateOperation.mock.calls[0][0].activeDeviceId).toBe('device-001');
+      /** @example Portable repositories survive the target change. */
       expect(topicMock.create).toHaveBeenCalledWith(
         expect.objectContaining({
-          metadata: expect.objectContaining({ boundDeviceId: 'device-001' }),
+          metadata: expect.objectContaining({
+            boundDeviceId: 'device-001',
+            repos: ['example/project'],
+          }),
         }),
         undefined,
       );
+      /** @example The old machine's directory is never stamped onto the new device. */
+      expect(topicMock.create.mock.calls[0][0].metadata).not.toHaveProperty('workingDirectory');
+      /** @example Structured directory configuration has the same device affinity. */
+      expect(topicMock.create.mock.calls[0][0].metadata).not.toHaveProperty(
+        'workingDirectoryConfig',
+      );
     });
 
+    /** @example Moving from a device to a sandbox preserves repositories only. */
     it('keeps a fixed sandbox target when the request asks for a device', async () => {
       mockDeviceProxy.isConfigured = true;
       mockDeviceProxy.queryDeviceList.mockResolvedValue([onlineDevice]);
@@ -567,13 +593,178 @@ describe('AiAgentService.execAgent - device auto-activation', () => {
 
       await service.execAgent({
         agentId: 'agent-1',
+        appContext: {
+          initialTopicMetadata: {
+            repos: ['example/project'],
+            workingDirectory: '/old-device/project',
+            workingDirectoryConfig: { path: '/old-device/project' },
+          },
+        },
         deviceId: 'device-001',
         prompt: 'Run a command',
       });
 
+      /** @example A fixed sandbox ignores the previous device. */
       expect(mockCreateOperation.mock.calls[0][0].activeDeviceId).toBeUndefined();
+      /** @example A sandbox inherits repository identifiers, not a device path. */
       expect(topicMock.create).toHaveBeenCalledWith(
-        expect.objectContaining({ metadata: undefined }),
+        expect.objectContaining({
+          metadata: expect.objectContaining({ repos: ['example/project'] }),
+        }),
+        undefined,
+      );
+      /** @example A sandbox must resolve its own working directory. */
+      expect(topicMock.create.mock.calls[0][0].metadata).not.toHaveProperty('workingDirectory');
+      /** @example Device worktree configuration cannot be reused in the sandbox. */
+      expect(topicMock.create.mock.calls[0][0].metadata).not.toHaveProperty(
+        'workingDirectoryConfig',
+      );
+    });
+
+    for (const executionTarget of ['device', 'sandbox'] as const) {
+      /** @example A legacy directory without a source device cannot be trusted on a fixed target. */
+      it(`drops an inherited directory with no source device for fixed ${executionTarget}`, async () => {
+        // ROOT CAUSE:
+        //
+        // Legacy topics can carry a working directory without boundDeviceId.
+        // Requiring a truthy requestedDeviceId skipped the cross-device guard,
+        // and topic creation incorrectly associated that path with the fixed target.
+        // Require a proven matching device before retaining a machine-local path.
+        mockDeviceProxy.isConfigured = true;
+        mockDeviceProxy.queryDeviceList.mockResolvedValue([onlineDevice]);
+        await useAgencyConfig({
+          boundDeviceId: executionTarget === 'device' ? 'device-001' : undefined,
+          executionTarget,
+          executionTargetSelectionPolicy: 'fixed',
+        });
+        service = new AiAgentService(mockDb, userId, { workspaceId: 'workspace-1' });
+
+        await service.execAgent({
+          agentId: 'agent-1',
+          appContext: {
+            initialTopicMetadata: {
+              repos: ['example/project'],
+              workingDirectory: '/legacy/project',
+              workingDirectoryConfig: { path: '/legacy/project' },
+            },
+          },
+          isInitialTopicMetadataInherited: true,
+          prompt: 'Continue the legacy project',
+        });
+
+        const metadata = topicMock.create.mock.calls[0][0].metadata;
+        /** @example Repository identifiers remain portable across execution targets. */
+        expect(metadata.repos).toEqual(['example/project']);
+        /** @example A fixed target resolves its own directory when the old source is unknown. */
+        expect(metadata).not.toHaveProperty('workingDirectory');
+        /** @example Structured directory settings require the same source-device proof. */
+        expect(metadata).not.toHaveProperty('workingDirectoryConfig');
+      });
+    }
+
+    for (const scope of ['personal', 'member'] as const) {
+      /** @example Non-fixed routing cannot prove the source of a legacy directory. */
+      it(`drops an inherited directory without a source device for ${scope} routing`, async () => {
+        // ROOT CAUSE:
+        //
+        // A legacy idle topic can have a directory without a device binding.
+        // Guarding only fixed policies left personal/member runs with that path,
+        // even though their current configured device can be a different machine.
+        // Reject inherited paths with an unknown source before every routing policy.
+        mockDeviceProxy.isConfigured = true;
+        mockDeviceProxy.queryDeviceList.mockResolvedValue([onlineDevice]);
+        await useAgencyConfig({
+          boundDeviceId: 'device-001',
+          executionTarget: 'device',
+          executionTargetSelectionPolicy: 'member',
+        });
+        service = new AiAgentService(
+          mockDb,
+          userId,
+          scope === 'member' ? { workspaceId: 'workspace-1' } : undefined,
+        );
+
+        await service.execAgent({
+          agentId: 'agent-1',
+          appContext: {
+            initialTopicMetadata: {
+              repos: ['example/project'],
+              workingDirectory: '/unknown-device/project',
+              workingDirectoryConfig: { path: '/unknown-device/project' },
+            },
+          },
+          isInitialTopicMetadataInherited: true,
+          prompt: 'Continue the legacy project',
+        });
+
+        const metadata = topicMock.create.mock.calls[0][0].metadata;
+        /** @example The configured target still receives the run. */
+        expect(mockCreateOperation.mock.calls[0][0].activeDeviceId).toBe('device-001');
+        /** @example Repository identities do not depend on the source machine. */
+        expect(metadata.repos).toEqual(['example/project']);
+        /** @example An unproven path is absent from the new topic. */
+        expect(metadata).not.toHaveProperty('workingDirectory');
+        /** @example Worktree configuration needs the same source proof. */
+        expect(metadata).not.toHaveProperty('workingDirectoryConfig');
+      });
+    }
+
+    /** @example Fresh user-selected metadata does not need an inherited source-device proof. */
+    it('retains fresh initial project metadata without an explicit device', async () => {
+      mockDeviceProxy.isConfigured = true;
+      mockDeviceProxy.queryDeviceList.mockResolvedValue([onlineDevice]);
+      await useAgencyConfig({
+        boundDeviceId: 'device-001',
+        executionTarget: 'device',
+        executionTargetSelectionPolicy: 'fixed',
+      });
+      service = new AiAgentService(mockDb, userId, { workspaceId: 'workspace-1' });
+      const initialTopicMetadata = {
+        workingDirectory: '/personal/project',
+        workingDirectoryConfig: { path: '/personal/project' },
+      };
+
+      await service.execAgent({
+        agentId: 'agent-1',
+        appContext: { initialTopicMetadata },
+        prompt: 'Continue my project',
+      });
+
+      /** @example The new guard does not alter ordinary initial directory selection. */
+      expect(topicMock.create.mock.calls[0][0].metadata).toMatchObject(initialTopicMetadata);
+    });
+
+    /** @example An unchanged fixed device retains its own project directory. */
+    it('keeps the inherited directory when the fixed device is unchanged', async () => {
+      mockDeviceProxy.isConfigured = true;
+      mockDeviceProxy.queryDeviceList.mockResolvedValue([onlineDevice]);
+      await useAgencyConfig({
+        boundDeviceId: 'device-001',
+        executionTarget: 'device',
+        executionTargetSelectionPolicy: 'fixed',
+      });
+      service = new AiAgentService(mockDb, userId, { workspaceId: 'workspace-1' });
+      const initialTopicMetadata = {
+        repos: ['example/project'],
+        workingDirectory: '/same-device/project',
+        workingDirectoryConfig: { path: '/same-device/project' },
+      };
+
+      await service.execAgent({
+        agentId: 'agent-1',
+        appContext: { initialTopicMetadata },
+        deviceId: 'device-001',
+        prompt: 'Continue the project',
+      });
+
+      /** @example The same device keeps its directory and repository configuration. */
+      expect(topicMock.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metadata: expect.objectContaining({
+            ...initialTopicMetadata,
+            boundDeviceId: 'device-001',
+          }),
+        }),
         undefined,
       );
     });
