@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatSettingsTabs } from '@/store/global/initialState';
+import { useUserStore } from '@/store/user';
 
 import Content from './Content';
 
@@ -20,6 +21,7 @@ const mocks = vi.hoisted(() => ({
     featureFlags: {
       enableAgentSelfIteration: true,
     },
+    serverConfig: { agentIdentityProviders: [] as string[] },
   },
 }));
 
@@ -72,10 +74,15 @@ vi.mock('@/store/serverConfig', () => ({
     selector(mocks.serverState),
 }));
 
+const setIdentityLab = (enabled: boolean) =>
+  useUserStore.setState({ preference: { lab: { enableAgentIdentity: enabled } } } as any);
+
 describe('AgentSettings Content', () => {
   beforeEach(() => {
     mocks.agentState.isInbox = true;
     mocks.serverState.featureFlags.enableAgentSelfIteration = true;
+    mocks.serverState.serverConfig.agentIdentityProviders = [];
+    setIdentityLab(false);
   });
 
   it('exposes both tabs for inbox when feature is on', () => {
@@ -124,5 +131,31 @@ describe('AgentSettings Content', () => {
 
     const layout = screen.getByTestId('layout');
     expect(layout).toHaveAttribute('data-tabs', ChatSettingsTabs.Opening);
+  });
+
+  it('shows identity only with the Labs toggle on and a provider configured', () => {
+    mocks.serverState.featureFlags.enableAgentSelfIteration = false;
+    mocks.serverState.serverConfig.agentIdentityProviders = ['agent-mail'];
+
+    const { unmount } = render(<Content />);
+    // A configured provider alone does not surface the experiment.
+    expect(screen.getByTestId('layout')).toHaveAttribute('data-tabs', ChatSettingsTabs.Opening);
+    unmount();
+
+    setIdentityLab(true);
+    render(<Content />);
+    expect(screen.getByTestId('layout')).toHaveAttribute(
+      'data-tabs',
+      `${ChatSettingsTabs.Opening},${ChatSettingsTabs.Identity}`,
+    );
+  });
+
+  it('hides identity when the deployment has no identity provider, even in Labs', () => {
+    mocks.serverState.featureFlags.enableAgentSelfIteration = false;
+    setIdentityLab(true);
+
+    render(<Content />);
+
+    expect(screen.getByTestId('layout')).toHaveAttribute('data-tabs', ChatSettingsTabs.Opening);
   });
 });
