@@ -80,24 +80,15 @@ const KanbanBoard = memo<KanbanBoardProps>((props) => {
   const excludeStatuses = options.hideCompleted ? HIDDEN_WHEN_COMPLETED_STATUSES : undefined;
 
   const useFetchTaskGroupList = useTaskStore((s) => s.useFetchTaskGroupList);
-  // Keep the SWR handle only for `error` + `mutate` (the error/Retry state).
-  const { error, isLoading, isQueryScopeCurrent, mutate } = useFetchTaskGroupList(
+  // Keep the sync handle for `error` + `mutate` (the error/Retry state) and the
+  // `queryKey` the groups are read by.
+  const { error, isLoading, mutate, queryKey } = useFetchTaskGroupList(
     buildKanbanGroupQuery({ agentId, excludeStatuses, groupBy, myTaskScope, projectId }),
   );
-  // Drive the loading/empty boundary off the store's own init flag, NOT SWR's
-  // per-key `data`. On a scope or visibility switch the store resets
-  // `taskGroups` + `isTaskGroupListInit` together (`scopeChangeResetState`)
-  // while SWR still holds cached `data` for the target key — keying `hasSettled`
-  // off SWR `data` flashed the "no tasks" empty board during the refetch.
-  // `isTaskGroupListInit` resets in lockstep with `taskGroups`, so the settled
-  // signal never disagrees with the emptiness signal.
-  const isTaskGroupListInit = useTaskStore(taskListSelectors.isTaskGroupListInit);
-
-  const taskGroups = useTaskStore(taskListSelectors.taskGroups);
-  const currentTaskGroups = useMemo(
-    () => (isQueryScopeCurrent ? taskGroups : []),
-    [isQueryScopeCurrent, taskGroups],
-  );
+  // Each board query (scope, dimension, filters) is its own store entry, so the
+  // settled signal and the groups always describe the same board.
+  const isTaskGroupListInit = useTaskStore(taskListSelectors.isTaskGroupListInit(queryKey));
+  const currentTaskGroups = useTaskStore(taskListSelectors.taskGroups(queryKey));
   const updateTask = useTaskStore((s) => s.updateTask);
   const changeTaskStatus = useTaskStatusChange();
 
@@ -150,26 +141,32 @@ const KanbanBoard = memo<KanbanBoardProps>((props) => {
       if ((groupBy === 'assignee' || groupBy === 'member') && !assigneeUpdate) return;
       if (groupBy === 'priority' && (task.priority ?? 0) === (patch.priority ?? 0)) return;
 
-      const prevGroups = useTaskStore.getState().taskGroups;
-      const nextGroups = moveTaskBetweenKanbanGroups(prevGroups, task, targetColumnKey, patch);
-      useTaskStore.setState({ taskGroups: nextGroups }, false, 'kanban/optimisticMove');
+      if (!queryKey) return;
+      // The move is idempotent, so the overlay stays correct when the status
+      // change also patches the card underneath it.
+      const move = useTaskStore.getState().internal_beginTaskGroupOptimistic(queryKey, (value) => ({
+        ...value,
+        groups: moveTaskBetweenKanbanGroups(value.groups, task, targetColumnKey, patch),
+      }));
 
       try {
         if (groupBy === 'status' && column.targetStatus) {
           const changed = await changeTaskStatus(task.identifier, column.targetStatus);
           if (!changed) {
-            useTaskStore.setState({ taskGroups: prevGroups }, false, 'kanban/cancelMove');
+            move.rollback();
+            return;
           }
         } else if ((groupBy === 'assignee' || groupBy === 'member') && assigneeUpdate) {
           await updateTask(task.identifier, assigneeUpdate);
         } else if (groupBy === 'priority') {
           await updateTask(task.identifier, { priority: patch.priority ?? 0 });
         }
+        move.commit();
       } catch {
-        useTaskStore.setState({ taskGroups: prevGroups }, false, 'kanban/revertMove');
+        move.rollback();
       }
     },
-    [canEditTask, changeTaskStatus, columns, groupBy, updateTask],
+    [canEditTask, changeTaskStatus, columns, groupBy, queryKey, updateTask],
   );
 
   const handleDragCancel = useCallback(() => {
@@ -338,12 +335,12 @@ const KanbanBoard = memo<KanbanBoardProps>((props) => {
   // undefined until the first fetch settles.
   return (
     <AsyncBoundary
-      data={(isQueryScopeCurrent && isTaskGroupListInit) || undefined}
+      data={isTaskGroupListInit || undefined}
       empty={emptyState}
       error={error}
       errorVariant={'block'}
       isEmpty={totalTasks === 0}
-      isLoading={isLoading || (!isQueryScopeCurrent && !error) || (!isTaskGroupListInit && !error)}
+      isLoading={isLoading || (!isTaskGroupListInit && !error)}
       loading={skeletonBoard}
       onRetry={() => mutate()}
     >
