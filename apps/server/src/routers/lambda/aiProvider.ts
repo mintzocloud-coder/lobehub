@@ -41,8 +41,19 @@ const aiProviderProcedure = wsCompatProcedure.use(serverDatabase).use(async (opt
   });
 });
 
+const aiProviderWriteProcedure = aiProviderProcedure.use(async ({ next }) => {
+  if (process.env.BOTSTEAM_ALLOW_CUSTOMER_PROVIDERS !== '1') {
+    throw new TRPCError({
+      code: 'FORBIDDEN',
+      message: 'BotsTeam AI providers are managed by the administrator',
+    });
+  }
+
+  return next();
+});
+
 export const aiProviderRouter = router({
-  checkProviderConnectivity: aiProviderProcedure
+  checkProviderConnectivity: aiProviderWriteProcedure
     .use(withScopedPermission('ai_provider:update'))
     .input(
       z.object({
@@ -100,7 +111,7 @@ export const aiProviderRouter = router({
       }
     }),
 
-  createAiProvider: aiProviderProcedure
+  createAiProvider: aiProviderWriteProcedure
     .use(withScopedPermission('ai_provider:create'))
     .input(CreateAiProviderSchema)
     .mutation(async ({ input, ctx }) => {
@@ -136,14 +147,14 @@ export const aiProviderRouter = router({
       return ctx.aiInfraRepos.getAiProviderRuntimeState(KeyVaultsGateKeeper.getUserKeyVaults);
     }),
 
-  removeAiProvider: aiProviderProcedure
+  removeAiProvider: aiProviderWriteProcedure
     .use(withScopedPermission('ai_provider:delete'))
     .input(z.object({ id: z.string() }))
     .mutation(async ({ input, ctx }) => {
       return ctx.aiProviderModel.delete(input.id);
     }),
 
-  toggleProviderEnabled: aiProviderProcedure
+  toggleProviderEnabled: aiProviderWriteProcedure
     .use(withScopedPermission('ai_provider:update'))
     .input(
       z.object({
@@ -162,7 +173,7 @@ export const aiProviderRouter = router({
       return ctx.aiProviderModel.toggleProviderEnabled(input.id, input.enabled);
     }),
 
-  updateAiProvider: aiProviderProcedure
+  updateAiProvider: aiProviderWriteProcedure
     .use(withScopedPermission('ai_provider:update'))
     .input(
       z.object({
@@ -174,7 +185,7 @@ export const aiProviderRouter = router({
       return ctx.aiProviderModel.update(input.id, input.value);
     }),
 
-  updateAiProviderConfig: aiProviderProcedure
+  updateAiProviderConfig: aiProviderWriteProcedure
     .use(withScopedPermission('ai_provider:update'))
     .input(
       z.object({
@@ -191,7 +202,7 @@ export const aiProviderRouter = router({
       );
     }),
 
-  updateAiProviderOrder: aiProviderProcedure
+  updateAiProviderOrder: aiProviderWriteProcedure
     .use(withScopedPermission('ai_provider:update'))
     .input(
       z.object({
