@@ -3,7 +3,6 @@ import { Avatar } from '@lobehub/ui';
 import { SkillsIcon } from '@lobehub/ui/icons';
 import {
   BellIcon,
-  Brain,
   BrainCircuit,
   ChartColumnBigIcon,
   Coins,
@@ -15,12 +14,10 @@ import {
   Info,
   KeyboardIcon,
   KeyIcon,
-  KeyRound,
   Map,
   MessageCircleIcon,
   MonitorSmartphoneIcon,
   PaletteIcon,
-  Sparkles,
   TerminalSquare,
 } from 'lucide-react';
 import { useMemo } from 'react';
@@ -64,7 +61,7 @@ export const useCategory = () => {
   const { t: tAuth } = useTranslation('auth');
   const { t: tSubscription } = useTranslation('subscription');
   const mobile = useServerConfigStore((s) => s.isMobile);
-  const { hideDocs, showApiKeyManage, showProvider } = useServerConfigStore(featureFlagsSelectors);
+  const { hideDocs } = useServerConfigStore(featureFlagsSelectors);
   const [avatar, username] = useUserStore((s) => [
     userProfileSelectors.userAvatar(s),
     userProfileSelectors.nickName(s),
@@ -142,20 +139,9 @@ export const useCategory = () => {
       });
     }
 
-    // Agent group
+    // Agent group. BotsTeam is a managed AI service, so provider credentials,
+    // model assignment, and API-key controls stay in /admin only.
     const agentItems: CategoryItem[] = [
-      // Provider settings should not depend on Advanced tools: new users may need
-      // non-LobeHub providers, and desktop users often bring their own API keys.
-      showProvider && {
-        icon: Brain,
-        key: SettingsTabs.Provider,
-        label: t('tab.provider'),
-      },
-      {
-        icon: Sparkles,
-        key: SettingsTabs.ServiceModel,
-        label: t('tab.serviceModel'),
-      },
       {
         icon: SkillsIcon,
         key: SettingsTabs.Skill,
@@ -167,21 +153,11 @@ export const useCategory = () => {
         label: t('tab.memory'),
       },
       {
-        icon: KeyRound,
-        key: SettingsTabs.Creds,
-        label: t('tab.creds'),
-      },
-      showApiKeyManage && {
-        icon: KeyIcon,
-        key: SettingsTabs.APIKey,
-        label: tAuth('tab.apikey'),
-      },
-      {
         icon: MessageCircleIcon,
         key: SettingsTabs.Messenger,
         label: t('tab.messenger'),
       },
-    ].filter(Boolean) as CategoryItem[];
+    ];
 
     groups.push({
       items: agentItems,
@@ -237,8 +213,6 @@ export const useCategory = () => {
     enableBusinessFeatures,
     hideDocs,
     mobile,
-    showApiKeyManage,
-    showProvider,
     isDevMode,
     avatarUrl,
     username,
