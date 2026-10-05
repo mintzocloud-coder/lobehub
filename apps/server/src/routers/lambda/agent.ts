@@ -13,7 +13,7 @@ import { FileModel } from '@/database/models/file';
 import { KnowledgeBaseModel } from '@/database/models/knowledgeBase';
 import { SessionModel } from '@/database/models/session';
 import { UserModel } from '@/database/models/user';
-import { workspaceMembers } from '@/database/schemas';
+import { botsteamCustomerPlans, botsteamPlans, workspaceMembers } from '@/database/schemas';
 import { router } from '@/libs/trpc/lambda';
 import { serverDatabase } from '@/libs/trpc/lambda/middleware';
 import { AgentService } from '@/server/services/agent';
@@ -36,6 +36,27 @@ const agentProcedure = wsCompatProcedure.use(serverDatabase).use(async (opts) =>
       sessionModel: new SessionModel(ctx.serverDB, ctx.userId, wsId),
     },
   });
+});
+
+const agentCreateProcedure = agentProcedure.use(async ({ ctx, next }) => {
+  const [subscription] = await ctx.serverDB
+    .select({ agentsCount: botsteamPlans.agentsCount })
+    .from(botsteamCustomerPlans)
+    .innerJoin(botsteamPlans, eq(botsteamCustomerPlans.planId, botsteamPlans.id))
+    .where(eq(botsteamCustomerPlans.userId, ctx.userId))
+    .limit(1);
+
+  if (subscription) {
+    const currentAgents = await ctx.agentModel.countAgents();
+    if (currentAgents >= subscription.agentsCount) {
+      throw new TRPCError({
+        code: 'FORBIDDEN',
+        message: 'BOTSTEAM_AGENT_LIMIT_REACHED',
+      });
+    }
+  }
+
+  return next();
 });
 
 export const agentRouter = router({
@@ -75,7 +96,7 @@ export const agentRouter = router({
    * Create a new agent with session
    * Returns the created agent ID and session ID
    */
-  createAgent: agentProcedure
+  createAgent: agentCreateProcedure
     .use(withScopedPermission('agent:create'))
     .input(
       z.object({
@@ -127,7 +148,7 @@ export const agentRouter = router({
    * Used for Group Agent Builder to create agents for groups.
    * Returns only the agent ID.
    */
-  createAgentOnly: agentProcedure
+  createAgentOnly: agentCreateProcedure
     .use(withScopedPermission('agent:create'))
     .input(
       z.object({
@@ -173,7 +194,7 @@ export const agentRouter = router({
    * Duplicate an agent and its associated session.
    * Returns the new agent ID and session ID.
    */
-  duplicateAgent: agentProcedure
+  duplicateAgent: agentCreateProcedure
     .use(withScopedPermission('agent:fork'))
     .input(
       z.object({
