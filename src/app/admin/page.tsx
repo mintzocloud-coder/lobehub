@@ -32,7 +32,8 @@ export default async function BotsTeamAdminPage() {
   const { db } = await requireBotsTeamAdmin();
   const month = new Date().toISOString().slice(0, 7);
 
-  const [providers, plans, customers, totalRow, trialRow, usageRows] = await Promise.all([
+  const [providers, plans, customers, totalRow, trialRow, usageRows, subscriptionRows] =
+    await Promise.all([
     db.select().from(botsteamAdminProviders).orderBy(desc(botsteamAdminProviders.isDefault)),
     db.select().from(botsteamPlans).orderBy(botsteamPlans.priceInr),
     db
@@ -67,13 +68,20 @@ export default async function BotsTeamAdminPage() {
       })
       .from(botsteamUsageMonthly)
       .where(eq(botsteamUsageMonthly.month, month)),
+    db
+      .select({
+        priceInr: botsteamPlans.priceInr,
+        status: botsteamCustomerPlans.status,
+      })
+      .from(botsteamCustomerPlans)
+      .innerJoin(botsteamPlans, eq(botsteamCustomerPlans.planId, botsteamPlans.id)),
   ]);
 
   const usage = new Map(usageRows.map((row) => [row.userId, row]));
   const totalCost = usageRows.reduce((sum, row) => sum + Number(row.aiCostUsd || 0), 0);
-  const paidCustomers = customers.filter((customer) => customer.status === 'paid');
-  const revenue = paidCustomers.reduce(
-    (sum, customer) => sum + (plans.find((plan) => plan.id === customer.planId)?.priceInr || 0),
+  const paidSubscriptions = subscriptionRows.filter((subscription) => subscription.status === 'paid');
+  const revenue = paidSubscriptions.reduce(
+    (sum, subscription) => sum + subscription.priceInr,
     0,
   );
 
@@ -127,7 +135,7 @@ export default async function BotsTeamAdminPage() {
         {[
           ['Total customers', totalRow[0]?.value || 0],
           ['Active trials', trialRow[0]?.value || 0],
-          ['Paid customers', paidCustomers.length],
+          ['Paid customers', paidSubscriptions.length],
           ['Monthly revenue', `₹${revenue.toLocaleString('en-IN')}`],
         ].map(([label, value]) => (
           <div key={String(label)} style={card}>
