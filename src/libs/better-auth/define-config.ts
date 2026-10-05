@@ -226,6 +226,16 @@ export function defineConfig(customOptions: CustomBetterAuthOptions) {
               createdAt: user.createdAt,
               // TODO: if add phone plugin, we should fill phone here
             });
+
+            await serverDB
+              .insert(schema.botsteamCustomerPlans)
+              .values({
+                planId: 'starter',
+                status: 'trial',
+                trialEndsAt: new Date(Date.now() + 7 * 86_400_000),
+                userId: user.id,
+              })
+              .onConflictDoNothing();
           },
         },
       },
