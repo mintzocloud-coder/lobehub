@@ -4,6 +4,7 @@ import { ChatErrorType } from '@lobechat/types';
 
 import { checkAuth } from '@/app/(backend)/middleware/auth';
 import { createTraceOptions, initModelRuntimeFromDB } from '@/server/modules/ModelRuntime';
+import { resolveBotsTeamManagedProvider } from '@/server/services/botsteamAdmin/providerResolver';
 import { type ChatStreamPayload } from '@/types/openai/chat';
 import { createErrorResponse } from '@/utils/errorResponse';
 import { getTracePayload } from '@/utils/trace';
@@ -21,18 +22,26 @@ export const POST = checkAuth(async (req: Request, { params, userId, serverDB })
     const workspaceId = await resolveValidWorkspaceIdFromRequest({ req, serverDB, userId });
 
     // ============  1. init chat model   ============ //
-    const modelRuntime = await initModelRuntimeFromDB(serverDB, userId, provider, workspaceId);
+    const managedProvider = await resolveBotsTeamManagedProvider(serverDB, provider);
+    const effectiveProvider = managedProvider?.providerId || provider;
+    const modelRuntime = await initModelRuntimeFromDB(
+      serverDB,
+      userId,
+      effectiveProvider,
+      workspaceId,
+    );
 
     // ============  2. create chat completion   ============ //
 
     const data = (await req.json()) as ChatStreamPayload;
+    if (managedProvider?.defaultModel) data.model = managedProvider.defaultModel;
 
     const tracePayload = getTracePayload(req);
 
     let traceOptions = {};
     // If user enable trace
     if (tracePayload?.enabled) {
-      traceOptions = createTraceOptions(data, { provider, trace: tracePayload });
+      traceOptions = createTraceOptions(data, { provider: effectiveProvider, trace: tracePayload });
     }
 
     return await modelRuntime.chat(data, {
