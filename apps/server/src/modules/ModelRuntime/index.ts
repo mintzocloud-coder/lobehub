@@ -22,6 +22,8 @@ import { getBusinessModelRuntimeHooks } from '@/business/server/model-runtime';
 import { AiProviderModel } from '@/database/models/aiProvider';
 import { type LobeChatDatabase } from '@/database/type';
 import { getLLMConfig } from '@/envs/llm';
+import { resolveBotsTeamManagedProvider } from '@/server/services/botsteamAdmin/providerResolver';
+import { createBotsTeamUsageHooks } from '@/server/services/botsteamAdmin/usageHooks';
 import { createLLMGenerationTracingHook } from '@/server/services/llmGenerationTracing/hook';
 
 import { KeyVaultsGateKeeper } from '../KeyVaultsEncrypt';
@@ -416,35 +418,31 @@ export const initModelRuntimeFromDB = async (
   provider: string,
   workspaceId?: string,
 ): Promise<ModelRuntime> => {
-  // 1. Get user's provider configuration from database
-  // NOTE: workspace-scoped ai_infra is deferred until the ai_infra surrogate-`_id`
-  // PK migration lands; AiProviderModel stays personal-scoped for now.
+  // BotsTeam managed-provider mode: deployment credentials take precedence over
+  // customer-owned provider settings. If no managed provider is configured,
+  // preserve the upstream per-user provider behavior during migration.
+  const managedProvider = await resolveBotsTeamManagedProvider(db, provider);
+  const effectiveProvider = managedProvider?.providerId || provider;
+
   const aiProviderModel = new AiProviderModel(db, userId);
+  const providerConfig = managedProvider
+    ? undefined
+    : await aiProviderModel.getAiProviderById(provider, KeyVaultsGateKeeper.getUserKeyVaults);
 
-  // Use getAiProviderById with KeyVaultsGateKeeper.getUserKeyVaults as decryptor
-  const providerConfig = await aiProviderModel.getAiProviderById(
-    provider,
-    KeyVaultsGateKeeper.getUserKeyVaults,
-  );
-
-  // 2. Resolve the runtime provider for custom providers
-  // For custom providers, use sdkType from settings (defaults to 'openai')
-  const sdkType = providerConfig?.settings?.sdkType;
-  const runtimeProvider = resolveRuntimeProvider(provider, sdkType);
-
-  // 3. Build ClientSecretPayload from keyVaults based on runtimeProvider
-  // This ensures provider-specific fields (e.g., cloudflareBaseURLOrAccountID) are included
-  const keyVaults = (providerConfig?.keyVaults || {}) as ProviderKeyVaults;
+  const sdkType = managedProvider?.runtimeProvider || providerConfig?.settings?.sdkType;
+  const runtimeProvider = resolveRuntimeProvider(effectiveProvider, sdkType);
+  const keyVaults = (managedProvider?.keyVaults ||
+    providerConfig?.keyVaults ||
+    {}) as ProviderKeyVaults;
   const payload = buildPayloadFromKeyVaults(keyVaults, runtimeProvider);
 
-  // 4. Get business hooks (billing in cloud, undefined in OSS)
-  const businessHooks = getBusinessModelRuntimeHooks(userId, provider, workspaceId);
+  const businessHooks = getBusinessModelRuntimeHooks(userId, effectiveProvider, workspaceId);
+  const tracingHooks = createLLMGenerationTracingHook(userId, effectiveProvider, workspaceId);
+  const botsTeamHooks = createBotsTeamUsageHooks(db, userId);
+  const hooks = mergeModelRuntimeHooks(
+    mergeModelRuntimeHooks(businessHooks, tracingHooks),
+    botsTeamHooks,
+  );
 
-  // 5. Compose with the per-call llm_generation_tracing hook (no-op when the
-  //    service is unconfigured, so OSS / self-hosted setups pay nothing for it).
-  const tracingHooks = createLLMGenerationTracingHook(userId, provider, workspaceId);
-  const hooks = mergeModelRuntimeHooks(businessHooks, tracingHooks);
-
-  // 6. Initialize ModelRuntime with the payload and hooks
-  return initModelRuntimeWithUserPayload(provider, payload, { userId }, hooks);
-};
+  return initModelRuntimeWithUserPayload(effectiveProvider, payload, { userId }, hooks);
+}
