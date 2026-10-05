@@ -75,3 +75,8 @@ VALUES
  ('starter','Starter',999,1000,3),
  ('pro','Pro',2999,5000,10)
 ON CONFLICT ("id") DO NOTHING;
+
+--> statement-breakpoint
+INSERT INTO "botsteam_customer_plans" ("user_id","plan_id","status","trial_ends_at")
+SELECT "id",'starter','trial',now() + interval '7 days' FROM "users"
+ON CONFLICT ("user_id") DO NOTHING;
