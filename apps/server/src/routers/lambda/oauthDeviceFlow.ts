@@ -25,7 +25,18 @@ const oauthProcedure = wsCompatProcedure.use(serverDatabase).use(async (opts) =>
     },
   });
 });
-const oauthWriteProcedure = oauthProcedure.use(withScopedPermission('ai_provider:update'));
+const oauthWriteProcedure = oauthProcedure
+  .use(withScopedPermission('ai_provider:update'))
+  .use(async ({ next }) => {
+    if (process.env.BOTSTEAM_ALLOW_CUSTOMER_PROVIDERS !== '1') {
+      throw new TRPCError({
+        code: 'FORBIDDEN',
+        message: 'BotsTeam AI providers are managed by the administrator',
+      });
+    }
+
+    return next();
+  });
 
 /**
  * Get OAuth Device Flow config for a provider
