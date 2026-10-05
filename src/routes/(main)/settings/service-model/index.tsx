@@ -1,25 +1,17 @@
 'use client';
 
-import { useTranslation } from 'react-i18next';
+import { Flexbox, Text } from '@lobehub/ui';
 
-import { ModelAssignmentsForm } from '@/features/ServiceModel';
-import SettingHeader from '@/routes/(main)/settings/features/SettingHeader';
-import { featureFlagsSelectors, useServerConfigStore } from '@/store/serverConfig';
-
-import Image from '../image/features/Image';
-import OpenAI from '../tts/features/OpenAI';
-
-const Page = () => {
-  const { t } = useTranslation('setting');
-  const { enableSTT, showAiImage } = useServerConfigStore(featureFlagsSelectors);
-  return (
-    <>
-      <SettingHeader title={t('tab.serviceModel')} />
-      <ModelAssignmentsForm />
-      {enableSTT && <OpenAI />}
-      {showAiImage && <Image />}
-    </>
-  );
-};
+const Page = () => (
+  <Flexbox align={'center'} gap={8} justify={'center'} padding={40} width={'100%'}>
+    <img alt="BotsTeam" height={52} src="/branding/mascot.png" width={52} />
+    <Text as={'h2'} style={{ margin: 0 }}>
+      Models are managed by BotsTeam
+    </Text>
+    <Text type={'secondary'}>
+      BotsTeam AI automatically uses the provider and default model selected by your administrator.
+    </Text>
+  </Flexbox>
+);
 
 export default Page;
